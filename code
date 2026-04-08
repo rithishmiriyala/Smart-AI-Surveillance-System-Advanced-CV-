@@ -1,0 +1,125 @@
+"""
+Smart AI Surveillance System - Main Entry Point
+================================================
+Run: python main.py --source 0          (webcam)
+     python main.py --source video.mp4  (video file)
+     python main.py --source rtsp://... (IP camera)
+"""
+
+import argparse
+import cv2
+import time
+import threading
+from detector import ObjectDetector
+from tracker import MultiObjectTracker
+from alert_system import AlertSystem
+from analytics import AnalyticsEngine
+from logger import SurveillanceLogger
+from utils import draw_detections, draw_hud, resize_frame
+
+def parse_args():
+    parser = argparse.ArgumentParser(description="Smart AI Surveillance System")
+    parser.add_argument("--source",     default=0,           help="Video source (0=webcam, path, or RTSP URL)")
+    parser.add_argument("--conf",       type=float, default=0.5,  help="Detection confidence threshold")
+    parser.add_argument("--save",       action="store_true",  help="Save output video")
+    parser.add_argument("--no-display", action="store_true",  help="Run headless (no GUI)")
+    parser.add_argument("--width",      type=int, default=1280, help="Display width")
+    parser.add_argument("--height",     type=int, default=720,  help="Display height")
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+
+    # ── Initialize Modules ──────────────────────────────────────────────────
+    logger    = SurveillanceLogger()
+    detector  = ObjectDetector(conf_threshold=args.conf)
+    tracker   = MultiObjectTracker()
+    alerter   = AlertSystem(logger=logger)
+    analytics = AnalyticsEngine(frame_width=args.width, frame_height=args.height)
+
+    # ── Open Video Source ───────────────────────────────────────────────────
+    source = int(args.source) if str(args.source).isdigit() else args.source
+    cap = cv2.VideoCapture(source)
+
+    if not cap.isOpened():
+        logger.error(f"Cannot open video source: {source}")
+        return
+
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH,  args.width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
+
+    fps_target = cap.get(cv2.CAP_PROP_FPS) or 30
+
+    # ── Optional Video Writer ────────────────────────────────────────────────
+    writer = None
+    if args.save:
+        fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+        writer = cv2.VideoWriter("surveillance_output.mp4", fourcc,
+                                 fps_target, (args.width, args.height))
+
+    logger.info("🚀 Surveillance system started")
+    frame_id   = 0
+    prev_time  = time.time()
+
+    # ── Main Loop ────────────────────────────────────────────────────────────
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            logger.warning("End of stream or frame read error.")
+            break
+
+        frame = resize_frame(frame, args.width, args.height)
+        frame_id += 1
+
+        # 1. Detect objects
+        detections = detector.detect(frame)
+
+        # 2. Track across frames
+        tracked_objects = tracker.update(detections, frame)
+
+        # 3. Analytics (heatmap, crowd density, loitering)
+        analytics.update(tracked_objects, frame)
+
+        # 4. Trigger alerts if needed
+        alerter.evaluate(tracked_objects, analytics, frame_id)
+
+        # 5. Draw overlays
+        curr_time = time.time()
+        fps = 1.0 / max(curr_time - prev_time, 1e-6)
+        prev_time = curr_time
+
+        output_frame = draw_detections(frame.copy(), tracked_objects)
+        output_frame = analytics.draw_heatmap(output_frame)
+        output_frame = draw_hud(output_frame, fps=fps,
+                                 person_count=analytics.current_person_count,
+                                 alert_count=alerter.alert_count)
+
+        if writer:
+            writer.write(output_frame)
+
+        if not args.no_display:
+            cv2.imshow("🎥 Smart AI Surveillance", output_frame)
+            key = cv2.waitKey(1) & 0xFF
+            if key == ord("q"):
+                logger.info("User quit.")
+                break
+            elif key == ord("s"):
+                snap_name = f"snapshot_{frame_id}.jpg"
+                cv2.imwrite(snap_name, output_frame)
+                logger.info(f"Snapshot saved: {snap_name}")
+            elif key == ord("h"):
+                analytics.save_heatmap()
+                logger.info("Heatmap saved.")
+
+    # ── Cleanup ──────────────────────────────────────────────────────────────
+    cap.release()
+    if writer:
+        writer.release()
+    cv2.destroyAllWindows()
+    analytics.save_report()
+    logger.info("✅ Surveillance session ended.")
+
+
+if __name__ == "__main__":
+    main()
